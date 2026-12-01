@@ -290,3 +290,7 @@ with md_path.open("w", encoding="utf-8") as f:
         )
 
 print(f"\nSaved results to {output_dir}")
+
+mismatched_queries = [name for name, output in query_outputs.items() if not output["matches"]]
+if mismatched_queries:
+    raise SystemExit(f"PostgreSQL and DuckDB results differ for: {', '.join(mismatched_queries)}")

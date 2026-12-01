@@ -22,7 +22,7 @@ For the Project 2 assignment brief, see [`Reports/Project_2.md`](Reports/Project
 1. How frequently does the pole position (P1) qualifier win the race?
 2. Which teams gained or lost the most net positions across the season?
 3. Which individual drivers gained or lost the most positions across the season?
-4. How many times (and at which circuits) has the pole position driver maintained the lead at the end of lap 1?
+4. How many times, and at which circuits, did the driver starting P1 retain the lead at the end of lap 1?
 5. What is the head-to-head qualifying position gap between teammates, and does it translate into final race results?
 6. What is the largest qualifying time gap (and position) to pole from which a driver still managed to win the race?
 
@@ -30,27 +30,28 @@ For the Project 2 assignment brief, see [`Reports/Project_2.md`](Reports/Project
 
 ## Repository layout
 
-Top-level folders are numbered in pipeline order, so the data flow is visible
-at a glance:
+The numbered folders follow the pipeline order.
 
 ```
 .
-├── 00_dags/            Airflow DAG — the entry point you trigger
-│   └── f1_ingestion.py
+├── 00_dags/            Airflow DAGs
+│   ├── f1_ingestion.py
+│   └── f1_duckdb_refresh.py
 ├── 01_ingestion/        Python: OpenF1 client, data-quality checks, bronze loader
 │   ├── openf1.py         API client + field mapping
 │   ├── quality.py        the data-quality check + parameter validation
 │   ├── extract.py        pulls and adapts one session (laps + results)
 │   ├── load_bronze.py    idempotent load into bronze
-│   ├── cli.py             manual debugging entry point
+│   ├── cli.py             manual ingestion and source archive backfill
 │   └── sql/bronze_setup.sql
 ├── 02_dbt/              dbt project: bronze -> silver -> gold
 │   └── models/{silver,gold}/
 ├── 03_queries/          the 6 business-question SQL queries (run against gold)
+├── 04_duckdb/           optional DuckDB refresh, comparison, and tests
 ├── archive/             Project 1 legacy, not used by the running pipeline
-├── docs/data_model.md   OpenF1 field mapping + known limitations
+├── docs/data_model.md   OpenF1 field mapping, source archive, and limitations
 ├── tests/test_pipeline.py
-├── docker/              Dockerfiles for warehouse, airflow, dbt images
+├── docker/              Dockerfiles for PostgreSQL, Airflow, dbt, and DuckDB
 └── compose.yaml
 ```
 
@@ -65,7 +66,7 @@ at a glance:
   00_dags/  Airflow: extract -> check -> load, one session at a time
       |
       v
-  bronze    PostgreSQL, raw JSONB, one row per driver/lap or driver/session
+  bronze    PostgreSQL, original endpoint JSONB per session + adapted lap/result rows
       |
       v  build_warehouse (same DAG, runs after all sessions are attempted)
   02_dbt/   silver (typed views) -> gold (star schema: 2 facts, 4 dims)
@@ -74,22 +75,23 @@ at a glance:
   03_queries/  the 6 business-question SQL queries
 ```
 
-1. **Source:** OpenF1's public historical API — `laps` and `session_result` are
-   the two distinct datasets (different grain: per-lap vs. per-driver-per-session).
-2. **Ingestion:** an Airflow DAG (`00_dags/f1_ingestion.py`) extracts, data-quality
-   checks, and loads one `(season, round, session)` batch at a time. Re-running
-   the same batch is a no-op in terms of row count — see [Idempotency](#idempotency).
-3. **Storage:** PostgreSQL, chosen because the workload is relational joins across
-   a handful of dimensions (driver/team/event) at season scale — no need for a
-   columnar or distributed engine, and it's what dbt and Airflow both integrate
-   with cleanly. Bronze/silver/gold are separate schemas in the same database.
-4. **Transformation:** the same DAG's final task, `build_warehouse`, runs
-   `dbt build` automatically after every session is attempted (see
-   [dbt automation](#dbt-automation)) — no manual step needed. It builds silver
-   (typed, cleaned views) and gold (the Project 1 star schema: 2 fact tables,
-   4 dimensions) from bronze.
-5. **Serving:** the 6 business questions are plain SQL against gold (see
-   [`03_queries/`](03_queries)). Dashboards are out of scope for this submission.
+1. **Source.** OpenF1 provides lap timing at driver–lap–session grain and
+   classifications at driver–session grain.
+2. **Ingestion.** `f1_ingestion` extracts, validates, and loads one
+   `(season, round, session)` batch per mapped task group. The extraction task
+   logs the OpenF1 meeting ID, session ID, and row counts. Airflow passes the
+   payload through XCom to validation and loading.
+3. **Storage.** PostgreSQL stores the original endpoint records in
+   `bronze.openf1_sessions` and the adapted lap and result rows in separate
+   Bronze tables. Transactional session replacement supports reruns. PostgreSQL
+   fits the project's indexed fact-to-dimension joins and runs locally in Compose.
+4. **Transformation.** `build_warehouse` runs `dbt build` after the session tasks
+   finish. dbt builds two Silver views and six Gold tables, and runs 27 data
+   tests. A successful build queues the separate DuckDB DAG. `report_status` then
+   determines the ingestion run's final status. [dbt automation](#dbt-automation)
+5. **Serving.** Six SQL queries run against PostgreSQL Gold. The optional DuckDB
+   DAG copies five Gold tables and compares Q2 and Q4 between engines.
+   [Business queries](03_queries/) · [DuckDB bonus](#duckdb-bonus)
 
 ---
 
@@ -107,15 +109,42 @@ known OpenF1 limitations (approximate lap positions, name-derived driver/team ID
 
 ## Data model
 
-Gold is a star schema with two fact tables and four dimensions:
+The warehouse covers Grand Prix qualifying and the main race. Sprint
+qualifying, sprint results, and sprint points are outside the project scope.
 
-- **FactLap** — one row per driver, lap, session, event
-- **FactDriverEventResult** — one row per driver, per race event (qualifying joined in)
-- **DimDriver**, **DimTeam**, **DimEvent** (Type 1), **DimDriverTeamAssignment** (Type 2, tracks mid-season team changes)
+| Model | Grain or history |
+|---|---|
+| `FactLap` | One row per driver, lap, session, and event |
+| `FactDriverEventResult` | One row per driver per Grand Prix main race. Grand Prix qualifying is joined when available. Grid, finish, and points describe the main race. |
+| `DimDriver`, `DimEvent` | Type 1. One row per driver identity or championship event. |
+| `DimTeam` | Type 1 within each OpenF1 team label. Kick Sauber and Audi have separate `TeamKey` values. |
+| `DimDriverTeamAssignment` | Type 2 history of observed driver–team affiliations, with effective and expiration dates. |
 
-Full column-level data dictionary and SCD justification:
-[`Reports/Project_1_long_version.md`](Reports/Project_1_long_version.md#5-data-model)
-(unchanged from Project 1 — see that doc for why).
+Both facts use `EventKey`, `DriverKey`, and `TeamKey` to join to their
+dimensions. `DimDriverTeamAssignment` uses `DriverKey` and `TeamKey` to
+record affiliation history. The implemented model uses text keys derived from
+OpenF1 data. [Current dbt model definitions](02_dbt/models/gold/schema.yml)
+
+### dbt model dependencies
+
+```mermaid
+flowchart LR
+    BR["bronze.session_results"] --> SR["silver.session_results"]
+    BL["bronze.laps"] --> SL["silver.laps"]
+    SR --> SL
+    SR --> DD["DimDriver"]
+    SR --> DT["DimTeam"]
+    SR --> DE["DimEvent"]
+    SR --> DA["DimDriverTeamAssignment"]
+    SR --> FR["FactDriverEventResult"]
+    SL --> FL["FactLap"]
+    DD --> FR
+    DD --> FL
+    DT --> FR
+    DT --> FL
+    DE --> FR
+    DE --> FL
+```
 
 ---
 
@@ -132,7 +161,36 @@ docker compose ps           # wait for warehouse / airflow-webserver / airflow-s
 
 Airflow UI: http://localhost:8080 (credentials from `.env`).
 PostgreSQL: `localhost:5433` (credentials from `.env`); bronze/silver/gold are
-separate schemas in the same `f1_warehouse` database. The DAG starts **paused**.
+separate schemas in the same `f1_warehouse` database. On first setup,
+`f1_ingestion` starts paused. The trigger-only `f1_duckdb_refresh` DAG
+starts enabled so it can process the first refresh. On an existing installation,
+Airflow preserves the saved pause setting. If a DuckDB run is queued and its
+DAG is paused, unpause it once. The queued run will proceed automatically.
+
+```sh
+docker compose exec airflow-scheduler airflow dags unpause f1_duckdb_refresh
+```
+
+### Upgrading an existing installation after DAG changes
+
+1. Let any active ingestion run finish. Before rebuilding the images, pause
+   ingestion so a due weekly run cannot start against the previously saved graph.
+   On a running stack, use `docker compose exec airflow-scheduler airflow dags pause f1_ingestion`.
+   If the stack is already stopped, start only the metadata database and use
+   a one-off CLI container:
+
+   ```sh
+   docker compose up -d --wait airflow-db
+   docker compose run --rm --no-deps airflow-scheduler airflow dags pause f1_ingestion
+   ```
+
+2. Run `docker compose --profile tools build` and `docker compose up -d`.
+   In the Airflow UI, check the ingestion DAG's current Graph view for
+   `build_warehouse → trigger_duckdb_refresh → report_status`. Check that the
+   bonus DAG is enabled and shows `refresh_duckdb → compare_engines`.
+3. Unpause `f1_ingestion`. A due weekly run can now start. To verify the
+   upgrade, check that its task history includes `report_status` and that the
+   triggered bonus run completes `compare_engines`.
 
 ---
 
@@ -184,8 +242,8 @@ docker compose run --rm dbt build
 
 ## dbt automation
 
-`00_dags/f1_ingestion.py`'s last task, `build_warehouse`, runs `dbt build`
-automatically — bronze → gold is a single DAG, with zero manual steps.
+The `build_warehouse` task in `f1_ingestion` runs `dbt build` automatically
+to transform Bronze into Silver and Gold.
 
 It works by having Airflow launch the existing `dbt` image as a **sibling
 container** (`DockerOperator`), exactly as if you'd typed
@@ -213,17 +271,28 @@ before — the automation is additive, not a replacement for manual runs.
 
 `f1_ingestion` has this task order:
 
-```
-plan_sessions -> ingest_session (one extract -> check -> load per session)
-              -> build_warehouse (dbt build) -> trigger_duckdb_refresh -> report_status
+```mermaid
+flowchart TD
+    subgraph Ingestion["f1_ingestion"]
+        Plan["plan_sessions"] --> Extract["ingest_session.extract"]
+        Extract --> Check["ingest_session.check"]
+        Check --> Load["ingest_session.load"]
+        Extract -. "XCom payload" .-> Load
+        Load --> Build["build_warehouse"]
+        Build --> Trigger["trigger_duckdb_refresh"]
+        Trigger --> Status["report_status"]
+    end
+    subgraph Bonus["f1_duckdb_refresh"]
+        Refresh["refresh_duckdb"] --> Compare["compare_engines"]
+    end
+    Trigger -. "queues bonus run" .-> Refresh
 ```
 
 ### The design choice
 
-`build_warehouse` and `trigger_duckdb_refresh` use `trigger_rule="all_done"`:
-they run once everything before them has *finished*, whether it succeeded or
-failed. Airflow's default (`all_success`) would skip them after any failure.
-We deliberately chose `all_done` because:
+`build_warehouse` uses `all_done` so it builds Gold after ingestion finishes,
+including when some sessions fail. `trigger_duckdb_refresh` requires a
+successful `build_warehouse` task before it queues the bonus DAG.
 
 - **One bad session must not block the rest.** Sessions load independently and
   each load is atomic (all of a session's rows or none), so bronze never holds
@@ -250,7 +319,7 @@ partial data still gets refreshed, but a failure is never hidden.
 | One session fails (e.g. OpenF1 error), others fine | that session failed, rest success | runs on the data that loaded | runs | **fails**, names the failed task | **failed** |
 | OpenF1 live-session lock (HTTP 401) on every call | all failed, or `plan_sessions` failed | runs on existing data | runs | **fails** | **failed** |
 | `plan_sessions` fails (e.g. calendar unreachable, bad config) | upstream_failed (never ran) | runs, rebuilds unchanged data | runs | **fails** | **failed** |
-| `build_warehouse` fails (dbt test or model error) | success | failed | runs | **fails** | **failed** |
+| `build_warehouse` fails (dbt test or model error) | success | failed | blocked (`upstream_failed`) | **fails** | **failed** |
 | `f1_duckdb_refresh` fails later | unaffected | unaffected | already succeeded (it only sends the trigger) | success | **success** (see that DAG's own status) |
 
 Failed tasks retry first (the DAG's default retries), so the table shows the
@@ -277,16 +346,15 @@ Optional (Project_2.md 2.5A, columnar engine) — never required for the
 required pipeline to build or run. Full writeup, query results, and manual
 run commands: [`04_duckdb/README.md`](04_duckdb/README.md).
 
-`build_warehouse`'s last step in `f1_ingestion` fires a **separate** DAG,
-`f1_duckdb_refresh` (refresh DuckDB from gold, then compare two business
-queries against PostgreSQL), via `TriggerDagRunOperator(wait_for_completion=False)`.
-That operator's only job is "tell Airflow to start this other DAG" — it
-succeeds the instant the trigger is sent and never checks whether
-`f1_duckdb_refresh` later succeeds or fails. So this bonus feature is
-automatic and part of the implemented pipeline, but **cannot affect
-`f1_ingestion`'s own pass/fail status** — an issue in the bonus DAG shows up
-as its own separate failed run in the Airflow UI, not as a failure of the
-required ingestion/dbt pipeline.
+After `build_warehouse` succeeds, `f1_ingestion` queues
+`f1_duckdb_refresh` with `wait_for_completion=False`. Check the status of the
+bonus run separately in Airflow.
+
+The bonus DAG reads five Gold tables in one consistent PostgreSQL snapshot
+and commits their DuckDB replacements together in `<compose-project>_duckdb-data`.
+The first successful refresh after an upgrade populates the new project volume.
+The comparison writes Markdown results and fails the bonus run if Q2 or Q4
+differs between engines.
 
 ---
 
@@ -302,8 +370,9 @@ Two separate layers, in order:
 2. **When a batch *is* loaded, it's a safe replace.** `01_ingestion/load_bronze.py`
    loads one session batch by deleting any existing rows for that
    `(season, round, session_type)` and inserting the freshly extracted rows, in
-   a single transaction. Running the same input again produces the same final
-   row counts — no duplicates, no failure. This was verified with a real
+   a single transaction. It also replaces that session's original OpenF1
+   records in `bronze.openf1_sessions`. Running the same input again produces
+   the same final row counts. This was verified with a real
    session loaded twice (928 laps / 20 results both times) and is covered by
    `tests/test_pipeline.py::IdempotencyTests`.
 
@@ -311,6 +380,19 @@ To force a genuine refresh of a round already in bronze (e.g. after an OpenF1
 correction), use the CLI directly — it skips layer 1 entirely and always
 re-extracts and re-loads: `ingestion.cli ingest --season ... --round ...
 --session ... --cutoff ...`.
+
+The normal setup creates `bronze.openf1_sessions` on new and existing
+warehouses. Backfill original records for previously loaded sessions with
+`backfill-source-records`. The command skips archived batches and compares
+source dates with the stored dates before replacing a batch. It can pick up
+OpenF1 corrections. After the backfill, run `f1_ingestion` to rebuild Gold
+and refresh DuckDB.
+
+```sh
+docker compose run --rm pipeline -m ingestion.cli backfill-source-records
+```
+
+[Bronze source traceability](docs/data_model.md#bronze-source-traceability)
 
 ---
 
@@ -325,6 +407,9 @@ docker compose run --rm -e F1_TEST_POSTGRES=1 pipeline -m unittest tests.test_pi
 
 # dbt tests (27 tests: uniqueness, not-null, relationships, fact grains, lap-time validity)
 docker compose run --rm dbt build
+
+# After building Gold, verify DuckDB matches and fails on a deliberate mismatch
+docker compose run --rm -T -v /data duckdb python - < 04_duckdb/tests/test_snapshot.py
 ```
 
 ---
@@ -337,123 +422,154 @@ After dbt builds Gold, open any file in [`03_queries/`](03_queries/) in a SQL cl
 docker compose exec -T warehouse sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < 03_queries/query_05_teammate_comparison.sql
 ```
 
-The Q1, Q3, Q5 and Q6 examples use the [checked-in Gold snapshot](04_duckdb/data/f1_analytics.duckdb), covering 24 rounds in 2025 and 20 in 2026. The Q2 and Q4 tables show the results recorded on 11 November 2026.
+The examples below come from the **1 December 2026** Gold build, with an
+exclusive cutoff of **30 November 2026 UTC**. It covers **24 rounds in
+2025** and **22 rounds in 2026** through Qatar. PostgreSQL Gold contained
+**46 events**, **963 driver-event results**, and **66,517 laps**.
+The Bronze archive covered **92 sessions**. The DuckDB comparison agreed
+with PostgreSQL on all **21 Q2 rows** and **34 Q4 rows**.
 
-**Q1 — how often does pole win the race?**
+### Q1 — how often does the P1 qualifier win?
 
-| races | pole wins | win % |
-|---|---|---|
-| 44 | 30 | 68.18 |
+| Races with a P1 qualifier | Wins by the P1 qualifier | Win % |
+| ---: | ---: | ---: |
+| 46 | 30 | 65.22 |
 
-**Q2 — net position change by team and season**:
+### Q2 — net position change by team and season
 
-| 2025 Team | Net Positions |   | 2026 Team | Net Positions |
-|---|---:|---|---|---:|
-| Alpine | 5 |   | Alpine | 32 |
-| Aston Martin | 50 |   | Aston Martin | 60 |
-| Ferrari | 62 |   | Ferrari | 15 |
-| Haas F1 Team | 134 |   | Haas F1 Team | 40 |
-| McLaren | -16 |   | McLaren | 25 |
-| Mercedes | 4 |   | Mercedes | -8 |
-| Racing Bulls | -60 |   | Racing Bulls | 71 |
-| Red Bull Racing | 42 |   | Red Bull Racing | 73 |
-| Williams | 75 |   | Williams | 44 |
-| Kick Sauber | 83 |   |  |  |
-|  |  |   | Audi | 38 |
-|  |  |   | Cadillac | 64 |
+Q2 and Q3 sum grid position minus finish position when both positions are
+positive. In this snapshot, **424 of 479** driver-event results contributed in
+2025 and **397 of 484** contributed in 2026.
 
-**Q3 — net position change by driver and season**
+| 2025 team | Net positions | 2026 team | Net positions |
+| --- | ---: | --- | ---: |
+| Haas F1 Team | 134 | Racing Bulls | 72 |
+| Kick Sauber | 83 | Red Bull Racing | 72 |
+| Williams | 75 | Cadillac | 70 |
+| Ferrari | 62 | Aston Martin | 60 |
+| Aston Martin | 50 | Williams | 45 |
+| Red Bull Racing | 42 | Audi | 44 |
+| Alpine | 5 | Haas F1 Team | 42 |
+| Mercedes | 4 | Alpine | 31 |
+| McLaren | -16 | McLaren | 24 |
+| Racing Bulls | -60 | Ferrari | 18 |
+|  |  | Mercedes | -8 |
 
-The query sums each driver's known grid-to-finish changes and ranks the totals from highest to lowest within each season. If none of a driver's races has both a positive grid position and a positive finish position, the total is `NULL` and sorts last. Ties are ordered by driver ID.
+### Q3 — net position change by driver and season
+
+Within each season, drivers are ranked by net positions gained. A driver
+without a measured change has a `NULL` total and appears last. Driver ID breaks ties.
 
 | 2025 driver | Net positions | 2026 driver | Net positions |
-|---|---:|---|---:|
-| Nico Hulkenberg | 75 | Sergio Perez | 49 |
-| Oliver Bearman | 73 | Liam Lawson | 47 |
-| Alexander Albon | 66 | Max Verstappen | 40 |
-| Esteban Ocon | 61 | Fernando Alonso | 36 |
-| Lance Stroll | 53 | Arvid Lindblad | 35 |
-| Lewis Hamilton | 53 | Isack Hadjar | 33 |
-| Yuki Tsunoda | 14 | Esteban Ocon | 27 |
-| Franco Colapinto | 11 | Franco Colapinto | 25 |
-| Carlos Sainz | 9 | Gabriel Bortoleto | 24 |
-| Charles Leclerc | 9 | Lance Stroll | 21 |
-| Gabriel Bortoleto | 8 | Carlos Sainz | 20 |
-| Kimi Antonelli | 8 | Lando Norris | 14 |
-| Jack Doohan | 6 | Valtteri Bottas | 14 |
-| Max Verstappen | 6 | Lewis Hamilton | 13 |
-| Liam Lawson | -1 | Alexander Albon | 12 |
-| Fernando Alonso | -3 | Nico Hulkenberg | 12 |
-| Oscar Piastri | -3 | Kimi Antonelli | 10 |
-| George Russell | -4 | Ryo Hirakawa | 8 |
-| Pierre Gasly | -12 | Yuki Tsunoda | 7 |
-| Lando Norris | -13 | Oliver Bearman | 6 |
-| Isack Hadjar | -37 | Pierre Gasly | 1 |
+| --- | ---: | --- | ---: |
+| Nico Hulkenberg | 75 | Sergio Perez | 53 |
+| Oliver Bearman | 73 | Max Verstappen | 42 |
+| Alexander Albon | 66 | Liam Lawson | 41 |
+| Esteban Ocon | 61 | Arvid Lindblad | 35 |
+| Lance Stroll | 53 | Fernando Alonso | 35 |
+| Lewis Hamilton | 53 | Carlos Sainz | 33 |
+| Yuki Tsunoda | 14 | Franco Colapinto | 29 |
+| Franco Colapinto | 11 | Gabriel Bortoleto | 28 |
+| Carlos Sainz | 9 | Esteban Ocon | 27 |
+| Charles Leclerc | 9 | Lance Stroll | 25 |
+| Gabriel Bortoleto | 8 | Lewis Hamilton | 20 |
+| Kimi Antonelli | 8 | Isack Hadjar | 19 |
+| Jack Doohan | 6 | Valtteri Bottas | 17 |
+| Max Verstappen | 6 | Nico Hulkenberg | 16 |
+| Liam Lawson | -1 | Oliver Bearman | 15 |
+| Fernando Alonso | -3 | Kimi Antonelli | 13 |
+| Oscar Piastri | -3 | Lando Norris | 13 |
+| George Russell | -4 | Alexander Albon | 12 |
+| Pierre Gasly | -12 | Oscar Piastri | 11 |
+| Lando Norris | -13 | Ryo Hirakawa | 8 |
+| Isack Hadjar | -37 | Yuki Tsunoda | 7 |
+|  |  | Pierre Gasly | 2 |
 |  |  | Charles Leclerc | -2 |
-|  |  | Oscar Piastri | -4 |
-|  |  | Rafael Camara | -9 |
-|  |  | George Russell | -13 |
+|  |  | Rafael Camara | -8 |
+|  |  | George Russell | -21 |
 
-**Q4 — pole sitter leading after lap 1**:
+### Q4 — P1 starter retained the lead at the end of lap 1
 
-| 2025 Event | Circuit | Driver | Count |   | 2026 Event | Circuit | Driver | Count |
-|---|---|---|---:|---|---|---|---|---:|
-| Austrian Grand Prix | Spielberg | Lando Norris | 2 |   | Austrian Grand Prix | Spielberg | George Russell | 2 |
-| Azerbaijan Grand Prix | Baku | Max Verstappen | 2 |   | Azerbaijan Grand Prix | Baku | George Russell | 2 |
-| Belgian Grand Prix | Spa-Francorchamps | Lando Norris | 2 |   | Belgian Grand Prix | Spa-Francorchamps | Kimi Antonelli | 2 |
-| Spanish Grand Prix | Catalunya | Oscar Piastri | 2 |   | Barcelona Grand Prix | Catalunya | George Russell | 2 |
-| Dutch Grand Prix | Zandvoort | Oscar Piastri | 2 |   | Dutch Grand Prix | Zandvoort | Lando Norris | 2 |
-| Italian Grand Prix | Monza | Max Verstappen | 2 |   | Italian Grand Prix | Monza | Pierre Gasly | 2 |
-| Monaco Grand Prix | Monte Carlo | Lando Norris | 2 |   | Monaco Grand Prix | Monte Carlo | Kimi Antonelli | 2 |
-| Singapore Grand Prix | Singapore | George Russell | 2 |   | Singapore Grand Prix | Singapore | Max Verstappen | 2 |
-| United States Grand Prix | Austin | Max Verstappen | 2 |   | United States Grand Prix | Austin | Kimi Antonelli | 2 |
-| Abu Dhabi Grand Prix | Yas Marina Circuit | Max Verstappen | 1 |   |  |  |  |  |
-| Australian Grand Prix | Melbourne | Lando Norris | 1 |   |  |  |  |  |
-| Bahrain Grand Prix | Sakhir | Oscar Piastri | 1 |   |  |  |  |  |
-| British Grand Prix | Silverstone | Max Verstappen | 1 |   |  |  |  |  |
-| Canadian Grand Prix | Montreal | George Russell | 1 |   |  |  |  |  |
-| Chinese Grand Prix | Shanghai | Oscar Piastri | 1 |   |  |  |  |  |
-| Hungarian Grand Prix | Hungaroring | Charles Leclerc | 1 |   |  |  |  |  |
-| Japanese Grand Prix | Suzuka | Max Verstappen | 1 |   |  |  |  |  |
-| Mexico City Grand Prix | Mexico City | Lando Norris | 1 |   |  |  |  |  |
-| Qatar Grand Prix | Lusail | Oscar Piastri | 1 |   |  |  |  |  |
-| São Paulo Grand Prix | Interlagos | Lando Norris | 1 |   |  |  |  |  |
-| Saudi Arabian Grand Prix | Jeddah | Max Verstappen | 1 |   |  |  |  |  |
-|  |  |  |  |   | Bahrain Grand Prix | Kuala Lumpur | Max Verstappen | 1 |
-|  |  |  |  |   | Las Vegas Grand Prix | Las Vegas | Max Verstappen | 1 |
-|  |  |  |  |   | Spanish Grand Prix | Madring | Lando Norris | 1 ||
+Q4 uses `GridPosition = 1`. Lap-end positions are estimated from OpenF1
+position samples. The P1 starter retained the lead in **34 races**.
+One P1 starter had an unknown lap-one position and is absent from the
+result. Each circuit count spans both seasons.
 
-**Q5 — does the better qualifier finish ahead of their teammate?**
+| Season | Event | Circuit | P1 starter | Circuit count |
+| ---: | --- | --- | --- | ---: |
+| 2025 | Abu Dhabi Grand Prix | Yas Marina Circuit | Max Verstappen | 1 |
+| 2025 | Australian Grand Prix | Melbourne | Lando Norris | 1 |
+| 2025 | Austrian Grand Prix | Spielberg | Lando Norris | 2 |
+| 2025 | Azerbaijan Grand Prix | Baku | Max Verstappen | 2 |
+| 2025 | Bahrain Grand Prix | Sakhir | Oscar Piastri | 1 |
+| 2025 | Belgian Grand Prix | Spa-Francorchamps | Lando Norris | 2 |
+| 2025 | British Grand Prix | Silverstone | Max Verstappen | 1 |
+| 2025 | Canadian Grand Prix | Montreal | George Russell | 1 |
+| 2025 | Chinese Grand Prix | Shanghai | Oscar Piastri | 1 |
+| 2025 | Dutch Grand Prix | Zandvoort | Oscar Piastri | 2 |
+| 2025 | Hungarian Grand Prix | Hungaroring | Charles Leclerc | 1 |
+| 2025 | Italian Grand Prix | Monza | Max Verstappen | 2 |
+| 2025 | Japanese Grand Prix | Suzuka | Max Verstappen | 1 |
+| 2025 | Mexico City Grand Prix | Mexico City | Lando Norris | 1 |
+| 2025 | Monaco Grand Prix | Monte Carlo | Lando Norris | 2 |
+| 2025 | Qatar Grand Prix | Lusail | Oscar Piastri | 2 |
+| 2025 | São Paulo Grand Prix | Interlagos | Lando Norris | 1 |
+| 2025 | Saudi Arabian Grand Prix | Jeddah | Max Verstappen | 1 |
+| 2025 | Singapore Grand Prix | Singapore | George Russell | 2 |
+| 2025 | Spanish Grand Prix | Catalunya | Oscar Piastri | 2 |
+| 2025 | United States Grand Prix | Austin | Max Verstappen | 2 |
+| 2026 | Austrian Grand Prix | Spielberg | George Russell | 2 |
+| 2026 | Azerbaijan Grand Prix | Baku | George Russell | 2 |
+| 2026 | Bahrain Grand Prix | Kuala Lumpur | Max Verstappen | 1 |
+| 2026 | Barcelona Grand Prix | Catalunya | George Russell | 2 |
+| 2026 | Belgian Grand Prix | Spa-Francorchamps | Kimi Antonelli | 2 |
+| 2026 | Dutch Grand Prix | Zandvoort | Lando Norris | 2 |
+| 2026 | Italian Grand Prix | Monza | Pierre Gasly | 2 |
+| 2026 | Las Vegas Grand Prix | Las Vegas | Max Verstappen | 1 |
+| 2026 | Monaco Grand Prix | Monte Carlo | Kimi Antonelli | 2 |
+| 2026 | Qatar Grand Prix | Lusail | George Russell | 2 |
+| 2026 | Singapore Grand Prix | Singapore | Max Verstappen | 2 |
+| 2026 | Spanish Grand Prix | Madring | Lando Norris | 1 |
+| 2026 | United States Grand Prix | Austin | Kimi Antonelli | 2 |
 
-Each row compares one teammate pair at one event and shows the gaps in qualifying and finishing positions. `BetterQualifierFinishedAhead` is true when the teammate who qualified ahead also finished ahead. Both drivers need positive positions in both sessions. A tie in either session gives a `NULL` outcome and is excluded from the season percentage.
+OpenF1 meeting `1308` supplies the 2026 Bahrain Grand Prix label and
+Kuala Lumpur circuit label. The Bronze archive preserves the upstream record
+for inspection. [Source traceability](docs/data_model.md#bronze-source-traceability)
 
-| 2025 McLaren event | Norris qualifying / finish | Piastri qualifying / finish | Qualifying gap | Finish gap | Better qualifier finished ahead? |
-|---|---:|---:|---:|---:|---|
+### Q5 — does the better qualifier finish ahead of their teammate?
+
+Each row compares a teammate pair at one event and shows both position
+gaps. Both drivers need positive qualifying and finishing positions. A tie
+in either session gives a `NULL` outcome and is excluded from the team-season
+percentage. The query returned **347 pairs**. Two 2025 McLaren examples follow.
+
+| Event | Norris qualifying / finish | Piastri qualifying / finish | Qualifying gap | Finish gap | Better qualifier finished ahead? |
+| --- | ---: | ---: | ---: | ---: | --- |
 | Abu Dhabi Grand Prix | 2 / 3 | 3 / 2 | 1 | 1 | No |
 | Australian Grand Prix | 1 / 1 | 2 / 9 | 1 | 8 | Yes |
 
-For McLaren in 2025, the better qualifier finished ahead in **15 of 22 comparable pairs (68.18%)**. The query repeats the team's season counts (`TeamSeasonAheadPairs`, `TeamSeasonComparablePairs`) and percentage (`TeamSeasonAheadPct`) on each event row. A team-season with only tied pairs has a `NULL` percentage. [Full Q5 query](03_queries/query_05_teammate_comparison.sql)
+For McLaren in 2025, the better qualifier finished ahead in
+**15 of 22 comparable pairs (68.18%)**. Q5 repeats the team-season
+counts and percentage on each event row. A team-season with only tied pairs
+has a `NULL` percentage. [Full Q5 query](03_queries/query_05_teammate_comparison.sql)
 
-**Q6 — largest qualifying gap to pole among race winners**
+### Q6 — largest qualifying gap to pole among race winners
 
-Only winners with a known qualifying gap are eligible. The query returns one row.
+The query returns the winner with the largest known qualifying gap to pole.
 
 | Event | Season | Driver | Qualifying position | Gap to pole (s) |
-|---|---:|---|---:|---:|
+| --- | ---: | --- | ---: | ---: |
 | Las Vegas Grand Prix | 2025 | Max Verstappen | 2 | 0.323 |
 
 ---
 
 ## Troubleshooting
 
-**`dependency failed to start: container warehouse is unhealthy`** — usually a
-leftover half-initialized volume from an interrupted first start. Fix with
-`docker compose down` then `docker volume rm data_engineering_f1_project_group_26_warehouse-data`
-and start again (this discards local warehouse data, which is rebuilt from
-scratch by re-triggering the DAG — `build_warehouse` runs `dbt build`
-automatically at the end).
+**Warehouse unhealthy.** Check `docker compose logs warehouse` for the
+PostgreSQL startup error before changing the volume. Recreating the warehouse
+volume requires a full ingestion run to restore Bronze, Silver, and Gold.
 
-**`OpenF1 request failed after 3 attempts`** — OpenF1 occasionally rate-limits
+**`OpenF1 request failed after 4 attempts`** — OpenF1 occasionally rate-limits
 or has brief outages; re-run the same command, extraction is safe to retry.
 If the underlying error is `401 Unauthorized: "Live F1 session in progress..."`,
 OpenF1 blocks its **entire** public API (including past seasons) while any F1
@@ -470,64 +586,58 @@ by an older version of `airflow-init`'s startup command (before it re-ran
 --rm airflow-init` followed by `docker compose restart airflow-scheduler
 airflow-webserver` — or simplest, `docker compose down -v` and start fresh.
 
-**Can't connect to PostgreSQL from a GUI client** — connect to `localhost:5433`
-(not `5432`, which is the separate `airflow-db` instance with different
-credentials), database `f1_warehouse`, user/password from `.env`'s
-`POSTGRES_USER`/`POSTGRES_PASSWORD`.
+**Can't connect to PostgreSQL from a GUI client.** Connect to
+`localhost:5433` by default, or use `POSTGRES_PORT` from `.env` if you
+changed it. Use the warehouse database `f1_warehouse` by default and the
+credentials from `POSTGRES_USER` and `POSTGRES_PASSWORD`.
 
-**`build_warehouse` fails with `Docker socket access - Permission denied on
-/var/run/docker.sock`** — host-OS-dependent. The socket is bind-mounted from
-the host, and the Airflow containers need to belong to its actual group (GID)
-to use it. Don't rely on `getent group docker` on your host — it only exists
-on Linux, and the socket's GID as seen from inside the container is what
-actually matters anyway. Instead, check it directly through the already-running
-stack (works the same on Windows/Mac/Linux, since it queries the Linux
-container, not your host):
+**Airflow Docker task fails with permission denied on `/var/run/docker.sock`.**
+Compare the socket's GID with the scheduler's group memberships.
+
 ```sh
-docker compose up -d                                                  # bring the stack up (DOCKER_GID defaults to 999)
-docker compose exec airflow-scheduler stat -c %g /var/run/docker.sock # the socket's real GID
+docker compose exec airflow-scheduler stat -c %g /var/run/docker.sock
+docker compose exec airflow-scheduler id
 ```
-If that number isn't already `999`, set `DOCKER_GID=<that number>` in your
-`.env`, then `docker compose up -d` again to recreate the containers with
-that group membership. Verify with `docker compose exec airflow-scheduler id`
-— the printed `groups=` list should include it. Docker Desktop (Windows/Mac)
-commonly reports `0` (root), which the containers already belong to by
-default, so no change is usually needed there. See
-[dbt automation](#dbt-automation).
+
+If the socket GID is missing from the scheduler's groups, set
+`DOCKER_GID` in `.env` to that GID and run `docker compose up -d` to
+recreate the Airflow services. If Docker itself is unreachable from Ubuntu
+on WSL, check Docker Desktop's integration for Ubuntu and verify
+`docker version` shows a server version before troubleshooting container
+permissions. [dbt automation](#dbt-automation)
 
 ---
 
 ## Stopping / exiting the project
 
-Three options, from least to most destructive:
+Four commands with different effects on containers, data, and images.
 
-| Command | Containers | Named volumes (bronze/silver/gold data, Airflow metadata) | Built images |
+| Command | Containers | Project volumes (warehouse, Airflow, DuckDB) | Built images |
 |---|---|---|---|
 | `docker compose stop` | Stopped, not removed | Kept | Kept |
 | `docker compose down` | Removed | Kept | Kept |
 | `docker compose down -v` | Removed | **Deleted** | Kept |
 | `docker compose down --rmi all -v` | Removed | **Deleted** | **Deleted** |
 
-- **`docker compose stop`** — pauses the containers (`warehouse`, `airflow-db`,
+- **`docker compose stop`** — stops the containers (`warehouse`, `airflow-db`,
   `airflow-scheduler`, `airflow-webserver`) without removing anything. Fastest
   to resume: `docker compose start` brings them back exactly as they were,
   with all your loaded data intact. Good for "I'm done for today, back
   tomorrow."
 - **`docker compose down`** — stops and removes the containers themselves
   (and the network), but the named volumes (`warehouse-data`, `airflow-db-data`,
-  `airflow-logs`) are untouched, since volumes are a separate resource from
+  `airflow-logs`, `duckdb-data`) are untouched, since volumes are a separate resource from
   containers in Docker. Next `docker compose up -d` recreates fresh containers
   that reattach to the same volumes — all your bronze/silver/gold data and
-  Airflow history are still there. This is the default, safe way to shut down.
+  Airflow history and the DuckDB snapshot are still there.
 - **`docker compose down -v`** — same as above, but also **deletes the named
   volumes**, i.e. all loaded data: every row in bronze/silver/gold, and the
-  Airflow metadata database (DAG run history, users, connections). The next
+  Airflow metadata and logs, plus the automatic DuckDB snapshot. The next
   `docker compose up -d` starts completely from scratch (empty warehouse,
   `airflow-init` re-runs, you'd need to re-trigger the DAG again — it rebuilds
-  bronze and gold together). This is what we used throughout this session to
-  verify changes against a genuinely clean first-time setup.
+  bronze and gold together).
 - **`docker compose down --rmi all -v`** — everything above, plus deletes the
-  three built images (`...-warehouse`, `...-airflow`, `...-dbt`) too. The next
+  built images (`...-warehouse`, `...-airflow`, `...-dbt`, `...-duckdb`) too. The next
   `docker compose --profile tools build` rebuilds them from the Dockerfiles
   (a few minutes, mostly downloading base images from cache). Rarely needed —
   only if you want to reclaim the disk space images use, or force a completely
@@ -541,5 +651,5 @@ filesystem, not in Docker.
 ## LLM disclosure
 
 - 
-- 
+- https://chatgpt.com/s/cx_6b0e79d047d08191b1f4bf886003df9e
 - 

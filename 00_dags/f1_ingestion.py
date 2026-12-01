@@ -9,8 +9,8 @@ session) pair: extract -> check -> load. Mapping per session means one failed
 extraction doesn't block any other session's load (see ingest_session.expand
 below). After all sessions are attempted, build_warehouse runs `dbt build`
 (as a sibling container -- see README "dbt automation") to refresh silver and
-gold from whatever is now in bronze, even if some sessions failed. Finally,
-trigger_duckdb_refresh fires the separate f1_duckdb_refresh DAG (bonus,
+gold from whatever is now in bronze, even if some sessions failed. After a
+successful build, trigger_duckdb_refresh fires the separate f1_duckdb_refresh DAG (bonus,
 Project_2.md 2.5A) without waiting for it, so that DAG's outcome can never
 affect this one's status -- see README "DuckDB bonus". The last task,
 report_status, fails the run if any earlier task failed, so partial refreshes
@@ -88,7 +88,11 @@ def f1_ingestion():
 
     @task_group(group_id="ingest_session")
     def ingest_session(parameters):
-        @task(max_active_tis_per_dag=1, execution_timeout=timedelta(minutes=15))
+        @task(
+            max_active_tis_per_dag=1,
+            execution_timeout=timedelta(minutes=15),
+            show_return_value_in_logs=False,
+        )
         def extract(parameters):
             # Serialized across all mapped instances: each extract spins up its
             # own OpenF1Client with its own independent request-rate throttle,
@@ -96,23 +100,31 @@ def f1_ingestion():
             # actual rate limit (observed: 429 Too Many Requests) even though
             # each individual client self-throttles to one request per ~2.2s.
             from ingestion.extract import extract_session
-            return extract_session(**parameters)
+            payload = extract_session(**parameters)
+            metadata = payload["metadata"]
+            get_current_context()["ti"].log.info(
+                "Extracted %s round %s %s (meeting %s, session %s): %s laps, %s results",
+                metadata["season"], metadata["round_number"], metadata["session_type"],
+                metadata["meeting_key"], metadata["session_key"],
+                len(payload["laps"]), len(payload["session_results"]),
+            )
+            return payload
 
-        @task
+        @task(do_xcom_push=False)
         def check(payload):
             from ingestion.quality import KNOWN_MISSING_LAPS, check_dataset
             meta = payload["metadata"]
             check_dataset("laps", payload["laps"],
                           allow_empty=(meta["season"], meta["round_number"], meta["session_type"]) in KNOWN_MISSING_LAPS)
             check_dataset("session_results", payload["session_results"])
-            return payload
 
         @task
         def load(payload):
             from ingestion.load_bronze import load_session
             return load_session(payload)
 
-        load(check(extract(parameters)))
+        payload = extract(parameters)
+        check(payload) >> load(payload)
 
     build_warehouse = DockerOperator(
         task_id="build_warehouse",
@@ -149,14 +161,12 @@ def f1_ingestion():
         task_id="trigger_duckdb_refresh",
         trigger_dag_id="f1_duckdb_refresh",
         wait_for_completion=False,
-        trigger_rule="all_done",
+        trigger_rule="all_success",
     )
 
-    # Airflow derives a run's final state from its leaf tasks only. Because
-    # build_warehouse and trigger_duckdb_refresh use all_done (so partial data
-    # still refreshes gold), a failed plan_sessions/extract/load would otherwise
-    # leave a green leaf and the run would report success. This last task keeps
-    # the partial refresh but fails the run if anything upstream failed.
+    # build_warehouse can succeed on partial data after an ingestion failure.
+    # As the leaf task, report_status propagates any failed upstream task to
+    # the DAG run's final state.
     @task(trigger_rule="all_done", retries=0)
     def report_status():
         dag_run = get_current_context()["dag_run"]

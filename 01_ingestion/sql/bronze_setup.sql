@@ -3,7 +3,7 @@ CREATE SCHEMA IF NOT EXISTS bronze;
 CREATE SCHEMA IF NOT EXISTS silver;
 CREATE SCHEMA IF NOT EXISTS gold;
 
-COMMENT ON SCHEMA bronze IS 'Validated OpenF1 source records as JSONB, one row per driver per session.';
+COMMENT ON SCHEMA bronze IS 'Original OpenF1 records and adapted rows for validated session batches.';
 COMMENT ON SCHEMA silver IS 'dbt-owned typed and standardised source views.';
 COMMENT ON SCHEMA gold IS 'dbt-owned Project 1 multi-fact star schema.';
 
@@ -37,3 +37,16 @@ CREATE TABLE IF NOT EXISTS bronze.laps (
 
 CREATE INDEX IF NOT EXISTS session_results_driver_idx ON bronze.session_results (driver_id, season, round_number);
 CREATE INDEX IF NOT EXISTS session_results_team_idx ON bronze.session_results (team_id, season, round_number);
+
+CREATE TABLE IF NOT EXISTS bronze.openf1_sessions (
+    season integer NOT NULL,
+    round_number integer NOT NULL,
+    session_type text NOT NULL CHECK (session_type IN ('Q', 'R')),
+    meeting_key integer NOT NULL,
+    session_key integer NOT NULL,
+    endpoint_records jsonb NOT NULL,
+    loaded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (season, round_number, session_type)
+);
+
+COMMENT ON TABLE bronze.openf1_sessions IS 'One captured OpenF1 batch per round and session type, with original records grouped by endpoint.';

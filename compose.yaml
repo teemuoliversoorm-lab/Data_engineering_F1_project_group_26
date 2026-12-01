@@ -21,12 +21,13 @@ x-airflow: &airflow
     DBT_IMAGE: ${COMPOSE_PROJECT_NAME:-data_engineering_f1_project_group_26}-dbt:latest
     # Used by 00_dags/f1_duckdb_refresh.py (the bonus DuckDB DAG) the same way.
     DUCKDB_IMAGE: ${COMPOSE_PROJECT_NAME:-data_engineering_f1_project_group_26}-duckdb:latest
+    DUCKDB_VOLUME: ${COMPOSE_PROJECT_NAME}_duckdb-data
     COMPOSE_NETWORK: ${COMPOSE_PROJECT_NAME:-data_engineering_f1_project_group_26}_default
   volumes:
-    - airflow-logs:/opt/airflow/logs
+    - &airflow-logs-mount airflow-logs:/opt/airflow/logs
     # Docker-outside-of-Docker: lets Airflow tasks launch sibling containers
     # (the dbt image) via the host's Docker daemon. See README "dbt automation".
-    - /var/run/docker.sock:/var/run/docker.sock
+    - &docker-socket-mount /var/run/docker.sock:/var/run/docker.sock
   # On native Linux, docker.sock is owned root:docker (mode 660) -- the
   # container's process (uid AIRFLOW_UID, group root) needs to additionally
   # belong to the host's "docker" group to read/write it. Docker Desktop
@@ -116,6 +117,11 @@ services:
   airflow-scheduler:
     <<: *airflow
     command: scheduler
+    volumes:
+      - *airflow-logs-mount
+      - *docker-socket-mount
+      # Let Compose create and manage the project volume used by the bonus DAG.
+      - duckdb-data:/opt/airflow/duckdb:ro
     depends_on:
       airflow-init:
         condition: service_completed_successfully
@@ -191,4 +197,3 @@ volumes:
   # runs via `docker compose run --rm duckdb[-compare]` use ./04_duckdb/data
   # instead, so results land in the repo -- see 04_duckdb/README.md.
   duckdb-data:
-    name: f1-duckdb-data

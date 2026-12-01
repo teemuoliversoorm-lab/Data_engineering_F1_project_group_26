@@ -22,7 +22,24 @@ that container — see `00_dags/f1_duckdb_refresh.py`.
 |---|---|---|
 | `docker compose run --rm duckdb` | bind mount `./04_duckdb/data` | **Yes** — writes `f1_analytics.duckdb` into `04_duckdb/data/` |
 | `docker compose run --rm duckdb-compare` | bind mount `./04_duckdb/data` | **Yes** — writes `results/*.md` into `04_duckdb/data/results/` |
-| DAG `f1_duckdb_refresh` (auto or manual trigger) | named volume `f1-duckdb-data` | **No** — writes into the Docker volume |
+| DAG `f1_duckdb_refresh` (auto or manual trigger) | named volume `<compose-project>_duckdb-data` | **No** — writes into the Docker volume |
+
+Compose creates a separate volume for each project. After upgrading from the
+shared `f1-duckdb-data` volume, trigger `f1_duckdb_refresh` to populate the new
+volume from PostgreSQL Gold. The previous volume can still be inspected by
+its original name.
+
+The refresh reads all five tables from one read-only PostgreSQL snapshot and
+commits the DuckDB replacements together. If the copy fails, any prior
+DuckDB snapshot stays intact. The comparison writes its Markdown results
+before exiting with an error if either query differs between the engines.
+
+After building the DuckDB image and Gold, verify both comparison outcomes
+using a disposable Docker volume:
+
+```sh
+docker compose run --rm -T -v /data duckdb python - < 04_duckdb/tests/test_snapshot.py
+```
 
 DuckDB was added as an optional analytical layer using a copy of the PostgreSQL Gold dimensional model. Refresh scripts replicate the Gold schema into native DuckDB tables, keeping DuckDB independent of the main pipeline.
 

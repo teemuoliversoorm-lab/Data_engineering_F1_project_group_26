@@ -1,7 +1,8 @@
 """Load one validated session batch into bronze.
 
 Idempotency strategy: delete this (season, round_number, session_type) batch,
-then insert the freshly extracted rows, all inside one transaction. Running
+then insert the adapted rows and store their original OpenF1 records in
+the same transaction. Running
 the same input again produces exactly the same rows -- no duplicates, and no
 separate "has this already been loaded?" bookkeeping is needed.
 """
@@ -26,6 +27,7 @@ def load_session(payload, connection=None):
     metadata = payload["metadata"]
     batch = (metadata["season"], metadata["round_number"], metadata["session_type"])
     laps, results = payload["laps"], payload["session_results"]
+    records = payload.get("openf1_records")
 
     # A lap must belong to a driver we have a result row for, otherwise the
     # foreign key below would reject it -- fail clearly instead of partially loading.
@@ -38,6 +40,25 @@ def load_session(payload, connection=None):
     connection = connection or psycopg.connect("")
     try:
         with connection.transaction():
+            if records is not None:
+                # The upsert also serializes concurrent refreshes of this session.
+                connection.execute(
+                    """INSERT INTO bronze.openf1_sessions
+                       (season, round_number, session_type, meeting_key, session_key, endpoint_records)
+                       VALUES (%s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (season, round_number, session_type) DO UPDATE SET
+                           meeting_key = EXCLUDED.meeting_key,
+                           session_key = EXCLUDED.session_key,
+                           endpoint_records = EXCLUDED.endpoint_records,
+                           loaded_at = now()""",
+                    (*batch, metadata["meeting_key"], metadata["session_key"], Jsonb(records)),
+                )
+            else:
+                # A legacy payload has no original records for the new batch.
+                connection.execute(
+                    "DELETE FROM bronze.openf1_sessions WHERE season=%s AND round_number=%s AND session_type=%s",
+                    batch,
+                )
             connection.execute(
                 "DELETE FROM bronze.laps WHERE season=%s AND round_number=%s AND session_type=%s", batch)
             connection.execute(

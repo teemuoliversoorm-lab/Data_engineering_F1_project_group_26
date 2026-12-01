@@ -16,6 +16,44 @@ How raw OpenF1 fields become the warehouse's field names (see
 | `ClassificationAvailable` | `true` if the driver has an actual `session_result` row; `false` if they only appear in `laps` (e.g. retired before classification) |
 | `Position` (lap) | **approximate** — see below |
 
+## Bronze source traceability
+
+`bronze.openf1_sessions` stores one row per season, round and session type
+with the upstream `meeting_key`, `session_key`, and the original decoded
+OpenF1 records in `endpoint_records`. It includes the meeting and its
+session records, laps, classifications and driver records. Race batches
+also include position samples. The starting-grid responses are keyed by
+the requested session ID, including any qualifying-session fallback. An empty
+array records a request that returned no records. For example, Baku 2025
+qualifying can have empty laps and populated classifications.
+
+The existing `source_record` columns in `bronze.laps` and
+`bronze.session_results` hold the adapted records that Silver reads. On a
+successful load, the original and adapted records are committed together.
+To inspect an archived meeting and its source IDs, query PostgreSQL:
+
+```sql
+SELECT season, round_number, session_type, meeting_key, session_key,
+       endpoint_records -> 'meetings' AS meeting_records
+FROM bronze.openf1_sessions
+WHERE meeting_key = 1308;
+```
+
+To archive previously loaded sessions, run the backfill command. The first
+example selects the 2026 meeting whose OpenF1 circuit label is Kuala Lumpur.
+The second processes every loaded session still missing its archive.
+
+```sh
+docker compose run --rm pipeline -m ingestion.cli backfill-source-records --season 2026 --round 16
+docker compose run --rm pipeline -m ingestion.cli backfill-source-records
+```
+
+The command re-ingests each session with the records currently available from
+OpenF1, so source corrections can change the adapted rows. It checks the
+stored event and session dates before replacing a batch. Each completed
+session commits independently. Rerun the command to resume after a failure.
+Run `f1_ingestion` afterward to rebuild Gold and refresh DuckDB.
+
 ## Known limitations
 
 - **OpenF1 blocks ALL requests (even for past seasons) while any F1 session is
@@ -60,8 +98,8 @@ How raw OpenF1 fields become the warehouse's field names (see
   returns 404 for it, but `session_result` is published (positions and pole
   winner). `KNOWN_MISSING_LAPS` in `01_ingestion/quality.py` lets exactly this
   session load with zero laps; for every other session, empty laps is still an
-  error. Its qualifying positions count in Q1/Q5; its lap-based gap is NULL,
-  so Q6 skips it.
+  error. The available qualifying positions and times come from the
+  classifications endpoint.
 - **Qualifying time comparisons can cross stages.** `QualifyingGapToPole` in
   gold compares `coalesce(Q3, Q2, Q1)` for both drivers; if one reached Q3 and
   the other was eliminated in Q1, the gap reflects different track conditions.

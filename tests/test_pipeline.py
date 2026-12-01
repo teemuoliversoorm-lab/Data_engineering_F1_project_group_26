@@ -11,7 +11,10 @@ Run with:
 import os
 import unittest
 import uuid
+from unittest.mock import Mock, patch
 
+from ingestion.cli import backfill_source_records
+from ingestion.extract import extract_session
 from ingestion.openf1 import adapt
 from ingestion.quality import DataQualityError, check_dataset
 
@@ -99,6 +102,39 @@ class OpenF1AdaptTests(unittest.TestCase):
         self.assertIsNone(result["Position"])
 
 
+class ExtractionTraceabilityTests(unittest.TestCase):
+    def test_extract_keeps_original_records_and_grid_source(self):
+        sessions = [
+            {"meeting_key": 100, "session_key": 200, "session_name": "Qualifying",
+             "date_start": "2025-03-15T05:00:00+00:00"},
+            {"meeting_key": 100, "session_key": 201, "session_name": "Race",
+             "date_start": "2025-03-16T05:00:00+00:00", "date_end": "2025-03-16T07:00:00+00:00"},
+        ]
+        responses = {
+            "sessions": sessions,
+            "meetings": [{"meeting_name": "Test GP", "country_name": "Testland",
+                          "circuit_short_name": "Test", "meeting_key": 100}],
+            "laps": [{"driver_number": 1, "lap_number": 1, "lap_duration": 90.5, "duration_sector_1": 30}],
+            "session_result": [{"driver_number": 1, "position": 1, "points": 25, "number_of_laps": 1}],
+            "drivers": [{"driver_number": 1, "full_name": "Test Driver", "team_name": "Test Team"}],
+            "position": [],
+        }
+        grid = [{"driver_number": 1, "position": 1, "lap_duration": 80.3}]
+
+        def fetch(endpoint, **filters):
+            if endpoint == "starting_grid":
+                return grid if filters["session_key"] == 200 else []
+            return responses[endpoint]
+
+        payload = extract_session(2025, 1, "R", "2026-01-01", client=Mock(get=fetch))
+        self.assertEqual(payload["metadata"]["meeting_key"], 100)
+        self.assertEqual(payload["metadata"]["session_key"], 201)
+        self.assertEqual(payload["openf1_records"], {**responses, "starting_grid": {"201": [], "200": grid}})
+        self.assertEqual(payload["openf1_records"]["laps"][0]["duration_sector_1"], 30)
+        self.assertEqual(payload["laps"][0]["LapTime"], "PT90.5S")
+        self.assertEqual(payload["session_results"][0]["GridPosition"], 1)
+
+
 @unittest.skipUnless(os.environ.get("F1_TEST_POSTGRES") == "1", "Set F1_TEST_POSTGRES=1 for PostgreSQL tests")
 class IdempotencyTests(unittest.TestCase):
     """Project 2 requires that re-running the pipeline for the same input
@@ -114,16 +150,45 @@ class IdempotencyTests(unittest.TestCase):
         admin = psycopg.connect("", autocommit=True)
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
         try:
-            connection = psycopg.connect("", dbname=database, autocommit=True)
-            initialize_database(connection)
+            with psycopg.connect("", dbname=database, autocommit=True) as connection:
+                initialize_database(connection)
+                load_session(SAMPLE_PAYLOAD, connection)  # legacy batch
+                initialize_database(connection)  # safe on an existing Bronze schema
 
-            load_session(SAMPLE_PAYLOAD, connection)
-            load_session(SAMPLE_PAYLOAD, connection)  # identical rerun
+                records = {"laps": [{"driver_number": 1, "duration_sector_1": 30}]}
+                traced_payload = dict(
+                    SAMPLE_PAYLOAD,
+                    metadata=dict(SAMPLE_PAYLOAD["metadata"], meeting_key=100, session_key=201),
+                    openf1_records=records,
+                )
+                wrong_session = dict(traced_payload, metadata=dict(
+                    traced_payload["metadata"], session_date="2025-03-17",
+                ))
+                with patch.dict(os.environ, {"PGDATABASE": database}):
+                    with patch("ingestion.cli.extract_session", return_value=wrong_session):
+                        with self.assertRaisesRegex(DataQualityError, "differ from"):
+                            backfill_source_records(season=2025, round_number=1)
+                    with patch("ingestion.cli.extract_session", return_value=traced_payload) as extract:
+                        self.assertEqual(backfill_source_records(season=2025)["sessions_archived"], 1)
+                        self.assertEqual(backfill_source_records()["sessions_archived"], 0)
+                        self.assertEqual(extract.call_count, 1)
+                load_session(traced_payload, connection)  # identical rerun
 
-            laps = connection.execute("SELECT count(*) FROM bronze.laps").fetchone()[0]
-            results = connection.execute("SELECT count(*) FROM bronze.session_results").fetchone()[0]
-            self.assertEqual((laps, results), (1, 1))
-            connection.close()
+                # The raw upsert runs before these duplicate adapted laps fail.
+                invalid_payload = dict(traced_payload, openf1_records={"laps": []},
+                                       laps=traced_payload["laps"] * 2)
+                with self.assertRaises(psycopg.errors.UniqueViolation):
+                    load_session(invalid_payload, connection)
+
+                laps = connection.execute("SELECT count(*) FROM bronze.laps").fetchone()[0]
+                results = connection.execute("SELECT count(*) FROM bronze.session_results").fetchone()[0]
+                self.assertEqual((laps, results), (1, 1))
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT meeting_key, session_key, endpoint_records FROM bronze.openf1_sessions"
+                    ).fetchall(),
+                    [(100, 201, records)],
+                )
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
             admin.close()

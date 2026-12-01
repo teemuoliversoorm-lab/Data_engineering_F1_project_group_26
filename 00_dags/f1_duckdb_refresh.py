@@ -25,7 +25,7 @@ DUCKDB_ENVIRONMENT = {
 # No host path is available here (Docker-outside-of-Docker), so this uses the
 # named volume rather than the ./04_duckdb/data bind mount that manual
 # `docker compose run` invocations use -- see compose.yaml's `duckdb-data`.
-DUCKDB_MOUNTS = [Mount(source="f1-duckdb-data", target="/data", type="volume")]
+DUCKDB_MOUNTS = [Mount(source=os.environ["DUCKDB_VOLUME"], target="/data", type="volume")]
 
 
 def duckdb_task(task_id, command):
@@ -47,6 +47,7 @@ def duckdb_task(task_id, command):
     dag_id="f1_duckdb_refresh",
     start_date=pendulum.datetime(2025, 1, 1, tz="Europe/Tallinn"),
     schedule=None,  # triggered by f1_ingestion, or manually
+    is_paused_upon_creation=False,
     catchup=False,
     max_active_runs=1,
     default_args={"retries": 1, "retry_delay": timedelta(minutes=2)},

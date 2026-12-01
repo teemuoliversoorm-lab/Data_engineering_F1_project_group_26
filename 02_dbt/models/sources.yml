@@ -2,9 +2,9 @@ version: 2
 sources:
   - name: bronze
     schema: bronze
-    description: "Validated OpenF1 source records as JSONB. Airflow owns ingestion (see 01_ingestion/)."
+    description: "Adapted OpenF1 records used by Silver. Original endpoint records are stored in bronze.openf1_sessions."
     tables:
       - name: laps
-        description: "One driver/lap/session/event, with original fields in source_record JSONB."
+        description: "One driver/lap/session/event, with adapted fields in source_record JSONB."
       - name: session_results
         description: "One driver/session/event; Q and R remain separate."
