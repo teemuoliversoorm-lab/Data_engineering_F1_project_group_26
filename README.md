@@ -320,7 +320,7 @@ partial data still gets refreshed, but a failure is never hidden.
 | OpenF1 live-session lock (HTTP 401) on every call | all failed, or `plan_sessions` failed | runs on existing data | runs | **fails** | **failed** |
 | `plan_sessions` fails (e.g. calendar unreachable, bad config) | upstream_failed (never ran) | runs, rebuilds unchanged data | runs | **fails** | **failed** |
 | `build_warehouse` fails (dbt test or model error) | success | failed | blocked (`upstream_failed`) | **fails** | **failed** |
-| `f1_duckdb_refresh` fails later | unaffected | unaffected | already succeeded (it only sends the trigger) | success | **success** (see that DAG's own status) |
+| `f1_duckdb_refresh` fails later, or its `compare_engines` finds DuckDB and PostgreSQL disagree (exits non-zero) | unaffected | unaffected | already succeeded (it only sends the trigger) | success | **success** (the failure shows only in the `f1_duckdb_refresh` DAG) |
 
 Failed tasks retry first (the DAG's default retries), so the table shows the
 state after retries are used up.
