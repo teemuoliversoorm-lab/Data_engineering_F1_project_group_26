@@ -49,7 +49,9 @@ The numbered folders follow the pipeline order.
 ├── 03_queries/          the 6 business-question SQL queries (run against gold)
 ├── 04_duckdb/           optional DuckDB refresh, comparison, and tests
 ├── archive/             Project 1 legacy, not used by the running pipeline
-├── docs/data_model.md   OpenF1 field mapping, source archive, and limitations
+├── docs/
+│   ├── data_flow.md     how data moves OpenF1 -> bronze -> silver -> gold (diagrams, lineage, key fields)
+│   └── data_model.md    OpenF1 field mapping, source archive, and limitations
 ├── tests/test_pipeline.py
 ├── docker/              Dockerfiles for PostgreSQL, Airflow, dbt, and DuckDB
 └── compose.yaml
@@ -92,6 +94,10 @@ The numbered folders follow the pipeline order.
 5. **Serving.** Six SQL queries run against PostgreSQL Gold. The optional DuckDB
    DAG copies five Gold tables and compares Q2 and Q4 between engines.
    [Business queries](03_queries/) · [DuckDB bonus](#duckdb-bonus)
+
+For a more detailed overview, including the DAG task flow, table-by-table
+lineage from bronze to gold, and how key fields change at each stage, see
+[docs/data_flow.md](docs/data_flow.md).
 
 ---
 
