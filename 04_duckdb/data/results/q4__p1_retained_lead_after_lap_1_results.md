@@ -19,7 +19,7 @@ PostgreSQL and DuckDB results match: Yes
 | 2025 | Japanese Grand Prix | Suzuka | openf1:max_verstappen | 1 |
 | 2025 | Mexico City Grand Prix | Mexico City | openf1:lando_norris | 1 |
 | 2025 | Monaco Grand Prix | Monte Carlo | openf1:lando_norris | 2 |
-| 2025 | Qatar Grand Prix | Lusail | openf1:oscar_piastri | 1 |
+| 2025 | Qatar Grand Prix | Lusail | openf1:oscar_piastri | 2 |
 | 2025 | São Paulo Grand Prix | Interlagos | openf1:lando_norris | 1 |
 | 2025 | Saudi Arabian Grand Prix | Jeddah | openf1:max_verstappen | 1 |
 | 2025 | Singapore Grand Prix | Singapore | openf1:george_russell | 2 |
@@ -34,6 +34,7 @@ PostgreSQL and DuckDB results match: Yes
 | 2026 | Italian Grand Prix | Monza | openf1:pierre_gasly | 2 |
 | 2026 | Las Vegas Grand Prix | Las Vegas | openf1:max_verstappen | 1 |
 | 2026 | Monaco Grand Prix | Monte Carlo | openf1:kimi_antonelli | 2 |
+| 2026 | Qatar Grand Prix | Lusail | openf1:george_russell | 2 |
 | 2026 | Singapore Grand Prix | Singapore | openf1:max_verstappen | 2 |
 | 2026 | Spanish Grand Prix | Madring | openf1:lando_norris | 1 |
 | 2026 | United States Grand Prix | Austin | openf1:kimi_antonelli | 2 |

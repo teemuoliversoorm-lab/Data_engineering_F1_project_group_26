@@ -14,14 +14,14 @@ PostgreSQL and DuckDB results match: Yes
 | 2025 | Mercedes | 4 |
 | 2025 | McLaren | -16 |
 | 2025 | Racing Bulls | -60 |
-| 2026 | Red Bull Racing | 73 |
-| 2026 | Racing Bulls | 71 |
-| 2026 | Cadillac | 64 |
+| 2026 | Racing Bulls | 72 |
+| 2026 | Red Bull Racing | 72 |
+| 2026 | Cadillac | 70 |
 | 2026 | Aston Martin | 60 |
-| 2026 | Williams | 44 |
-| 2026 | Haas F1 Team | 40 |
-| 2026 | Audi | 38 |
-| 2026 | Alpine | 32 |
-| 2026 | McLaren | 25 |
-| 2026 | Ferrari | 15 |
+| 2026 | Williams | 45 |
+| 2026 | Audi | 44 |
+| 2026 | Haas F1 Team | 42 |
+| 2026 | Alpine | 31 |
+| 2026 | McLaren | 24 |
+| 2026 | Ferrari | 18 |
 | 2026 | Mercedes | -8 |

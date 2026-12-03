@@ -41,18 +41,20 @@ using a disposable Docker volume:
 docker compose run --rm -T -v /data duckdb python - < 04_duckdb/tests/test_snapshot.py
 ```
 
-DuckDB was added as an optional analytical layer using a copy of the PostgreSQL Gold dimensional model. Refresh scripts replicate the Gold schema into native DuckDB tables, keeping DuckDB independent of the main pipeline.
+DuckDB was added as an optional downstream analytical layer. The refresh scripts replicate five selected PostgreSQL Gold tables into native DuckDB tables: DimEvent, DimDriver, DimTeam, FactDriverEventResult and FactLap. This allows DuckDB to support the selected analytical queries without becoming a dependency of the main ingestion and transformation pipeline.
 
-DuckDB is used as an optional analytical copy of the PostgreSQL Gold layer. Its columnar storage is well suited to the read-heavy query patterns in this project, where queries scan fact-table columns, join them with relatively small dimensions, and perform grouping and aggregation. This fits queries such as Q2, which aggregates position changes by team, and Q4, which joins lap-level data with event, driver, and result data to identify whether the pole-position driver retained the lead after lap 1.
+DuckDB is used as an optional analytical copy of the PostgreSQL Gold layer. Its columnar storage is well suited to the read-heavy query patterns in this project, where queries scan fact-table columns, join them with relatively small dimensions, and perform grouping and aggregation. This fits queries such as Q2, which aggregates position changes by season and team, and Q4, which joins lap-level data with event, driver and race-result data to identify whether the P1 starter retained the lead after lap one using estimated lap-end positions.
 
-PostgreSQL remains the primary warehouse because the dataset is small, the pipeline also performs ingestion and dbt-managed transformations there, and PostgreSQL provides a convenient relational store for the full Bronze–Silver–Gold workflow. DuckDB is therefore used mainly as a lightweight columnar analytical layer rather than as a replacement for PostgreSQL. In our measurements, PostgreSQL was slightly faster for the tested queries because the dataset is too small for DuckDB's columnar advantages to clearly outweigh per-query overhead. The comparison therefore demonstrates the architectural fit of DuckDB for analytical workloads rather than a general performance advantage over PostgreSQL.
+PostgreSQL remains the primary warehouse because it supports transactional ingestion, dbt-managed transformations and relational storage for the full Bronze–Silver–Gold workflow. DuckDB is therefore used as a lightweight columnar analytical layer rather than as a replacement for PostgreSQL. In our measurements, PostgreSQL was faster for both tested queries. Given the relatively small dataset, DuckDB's columnar storage advantages may not outweigh query execution overhead. The comparison therefore demonstrates the architectural suitability of DuckDB for analytical workloads rather than a general performance advantage over PostgreSQL.
 
 To validate DuckDB, Q2 and Q4 were executed in both engines, producing identical results. Each query was run once for warm-up and five additional times per engine, with median execution times reported.
 
+The comparison was performed on the 2025–2026 analytical dataset covering 46 events, 963 driver-event results and 66,517 laps. Both engines returned identical results for all 21 Q2 rows and 34 Q4 rows.
+
 | Query | Same result? | Result rows | PostgreSQL median (ms) | DuckDB median (ms) | PostgreSQL EXPLAIN execution (ms) |
 |---|---:|---:|---:|---:|---:|
-| Q2 - team position change | Yes | 21 | 1.320 | 5.143 | 0.942 |
-| Q4 - P1 retained lead after lap 1 | Yes | 33 | 2.851 | 8.904 | 0.666 |
+| Q2 - team position change | Yes | 21 | 0.790 | 4.582 | 0.884 |
+| Q4 - P1 retained lead after lap 1 | Yes | 34 | 1.315 | 9.702 | 0.852 |
 
 *Table 1. Query execution time comparison. These are small-dataset results,
 not a general performance benchmark — see discussion above.*
