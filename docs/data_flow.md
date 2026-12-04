@@ -129,6 +129,37 @@ Grain of each fact (one row per ...):
 | `factdrivereventresult` | driver in the main race of an event (qualifying columns joined on) | `eventkey`, `driverkey` |
 | `factlap` | driver, lap and session (Q or R) of an event | `eventkey`, `driverkey`, `sessiontype`, `lapnumber` |
 
+### Data volume
+
+Measured on 2 December 2026, after loading the 2025 and 2026 seasons
+(92 sessions). Row counts come from `pg_stat_user_tables`, so they are
+estimates.
+
+| Layer | Table | Approx. rows | Total size |
+|---|---|---:|---:|
+| bronze | `laps` | 66,517 | 52 MB |
+| bronze | `session_results` | 1,767 | 2.4 MB |
+| bronze | `openf1_sessions` | 92 | 4.8 MB |
+| silver | `laps`, `session_results` | views | no storage |
+| gold | `factlap` | 66,517 | 17 MB |
+| gold | `factdrivereventresult` | 963 | 376 kB |
+| gold | `dimevent` | 46 | 48 kB |
+| gold | `dimdriver` | 26 | 48 kB |
+| gold | `dimteam` | 12 | 32 kB |
+| gold | `dimdriverteamassignment` | 34 | 48 kB |
+
+The whole warehouse is roughly 75 MB. `bronze.laps` is the largest table
+because each row keeps the full source JSON plus the session metadata. To
+reproduce the numbers:
+
+```sql
+SELECT schemaname, relname,
+       pg_size_pretty(pg_total_relation_size(relid)) AS total,
+       n_live_tup AS approx_rows
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC;
+```
+
 Key points:
 
 - **Silver models are views** (`+materialized: view`) — typed projections,
@@ -179,7 +210,8 @@ flowchart LR
   this one, so that data repeats between the Q and R rows; and
   `starting_grid` is keyed by session key, because a grid can come from the
   qualifying session. **No dbt model reads it** — it exists for traceability
-  and debugging. The only code consumer is
+  and debugging. The Bronze archive lets you trace a warehouse result back to the data OpenF1 supplied. That matters because the pipeline renames fields, converts values, and combines records from several endpoints before dbt builds Gold. The archive keeps the original records and their meeting and session IDs so you can check what happened along the way. 
+  The only code consumer is
   `ingestion.cli backfill-source-records`, which uses it to find
   already-loaded sessions missing their archive. If a load payload has no
   original records (legacy path), `load` deletes that session's archive row
@@ -187,7 +219,7 @@ flowchart LR
   (example in `data_model.md`).
 - **`dimdriverteamassignment` is a dead end.** No fact table, no query in
   `03_queries/` and no DuckDB table uses it. It records team history
-  (effective/expiration dates) but nothing downstream reads it.
+  (effective/expiration dates) but nothing downstream reads it. It exists because team membership might change mid-season and it can be important solving future problems.
 - **`KNOWN_MISSING_LAPS`** (`01_ingestion/quality.py`): sessions where
   OpenF1 permanently lacks lap data (currently only Baku 2025 qualifying)
   load with zero laps — `extract`/`check` allow empty laps *only* for listed

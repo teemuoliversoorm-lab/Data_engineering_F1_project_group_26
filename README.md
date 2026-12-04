@@ -87,6 +87,8 @@ The numbered folders follow the pipeline order.
    `bronze.openf1_sessions` and the adapted lap and result rows in separate
    Bronze tables. Transactional session replacement supports reruns. PostgreSQL
    fits the project's indexed fact-to-dimension joins and runs locally in Compose.
+   The warehouse holds about 66,500 laps across 92 sessions, roughly 75 MB in
+   total (2 December 2026); see [Data volume](docs/data_flow.md#data-volume).
 4. **Transformation.** `build_warehouse` runs `dbt build` after the session tasks
    finish. dbt builds two Silver views and six Gold tables, and runs 27 data
    tests. A successful build queues the separate DuckDB DAG. `report_status` then
@@ -337,7 +339,7 @@ When `plan_sessions` fails, nothing new was loaded, so `build_warehouse` and
 `trigger_duckdb_refresh` just redo work on unchanged data (about 15 seconds).
 That is wasted but harmless, and the run still turns red via `report_status`.
 We accepted this on purpose to keep the DAG simple: skipping them only in this
-case needs an extra gate task and one more concept for newcomers to follow.
+case needs an extra gate task and one more concept to follow.
 
 If the data grows large enough that an empty rebuild becomes slow or costly,
 revisit this: make `build_warehouse` depend on `plan_sessions` succeeding (the
@@ -361,6 +363,12 @@ and commits their DuckDB replacements together in `<compose-project>_duckdb-data
 The first successful refresh after an upgrade populates the new project volume.
 The comparison writes Markdown results and fails the bonus run if Q2 or Q4
 differs between engines.
+
+**Why the bonus is a demonstration at this size.** The whole warehouse is
+about 75 MB (roughly 66,500 laps across 92 sessions, measured on 2 December
+2026; see [Data volume](docs/data_flow.md#data-volume)). DuckDB's advantages
+for large analytical scans are limited at this size, so PostgreSQL remains the
+source of truth and DuckDB is an optional copy.
 
 ---
 
@@ -656,6 +664,6 @@ filesystem, not in Docker.
 
 ## LLM disclosure
 
-- 
-- https://chatgpt.com/s/cx_6b0e79d047d08191b1f4bf886003df9e
-- 
+- https://chatgpt.com/share/6afdac0c-3388-83eb-833c-4e3097449179 
+- https://chatgpt.com/share/6b118ea6-59c4-83ed-8405-9bd546686eb5 
+- Visual Studio Code fork (Devin IDE) code assistance
